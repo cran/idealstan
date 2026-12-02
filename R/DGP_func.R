@@ -1,4 +1,72 @@
 
+# Helpers for posterior quantities ----------------------------------------
+
+# In id_post_pred(), pr_vote and pr_absence are draws x observations matrices
+# for one item, and outcome is the outcome for each observation as passed to
+# Stan, where missing values of inflated models are coded at or above miss_val.
+
+#' Which observations are coded as missing
+#' @noRd
+.miss_rows <- function(outcome, miss_val, inflate) {
+  if(inflate && length(miss_val) == 1 && !is.na(miss_val)) {
+    outcome >= miss_val
+  } else {
+    rep(FALSE, length(outcome))
+  }
+}
+
+#' Repeat a per-observation vector as a draws x observations matrix
+#' @noRd
+.by_obs <- function(x, n_draws) {
+  matrix(x, nrow=n_draws, ncol=length(x), byrow=TRUE)
+}
+
+#' Add the missing-data model to the log density of the observed outcomes
+#'
+#' Matches the Stan likelihood: for inflated models, observed rows add
+#' log Pr(observed) and missing rows are log Pr(missing).
+#' @noRd
+.inflate_log_lik <- function(obs_ll, pr_absence, is_miss, inflate) {
+  if(!inflate) return(obs_ll)
+  miss_mat <- .by_obs(is_miss, nrow(obs_ll))
+  out <- log1p(-pr_absence) + obs_ll
+  out[miss_mat] <- log(pr_absence[miss_mat])
+  out
+}
+
+#' Expected outcome, times Pr(observed) for inflated models
+#' @noRd
+.inflate_epred <- function(expected, pr_absence, inflate) {
+  out <- if(inflate) (1 - pr_absence) * expected else expected
+  attr(out,'output') <- 'all'
+  out
+}
+
+#' Posterior predictions of one item for the output asked for
+#'
+#' `votes` holds the predicted outcomes (draws x observations), coded as the
+#' outcome is coded in the data passed to Stan, as if every outcome were
+#' observed. `output` is `'observed'` (these outcomes), `'missing'` (1 if the
+#' outcome is predicted to be missing, 0 if not) or `'all'` (the outcomes, with
+#' `miss_val` where they are predicted to be missing). Only inflated models
+#' predict missing outcomes.
+#' @noRd
+.predict_output <- function(votes, pr_absence, inflate, miss_val, output) {
+  n_draws <- nrow(pr_absence)
+  votes <- matrix(as.numeric(votes), nrow=n_draws)
+  if(inflate) {
+    is_miss <- matrix(runif(length(pr_absence)) < pr_absence, nrow=n_draws)
+  } else {
+    is_miss <- matrix(FALSE, nrow=n_draws, ncol=ncol(pr_absence))
+  }
+  out <- switch(output,
+                observed=votes,
+                missing=is_miss + 0,
+                all=ifelse(is_miss, miss_val, votes))
+  attr(out,'output') <- output
+  out
+}
+
 # DGP Functions -----------------------------------------------------------
 
 # Functions used to generate all the models
@@ -13,7 +81,9 @@
                     time_points=NULL,
                     type='simulate',
                     outcome=NULL,
+                    miss_val=NULL,
                     latent_space=NULL,
+                    output=NULL,
                     cov_effect=NULL,
                     person_x=NULL,
                     person_cov_effect=NULL,
@@ -23,36 +93,25 @@
                     item_miss_discrim_cov_effect=NULL,
                     ...) {
 
-  
-  # need a factor to multiply the probability for latent-space models
-  if(latent_space && inflate) {
-    mul_fac <- 2
-  } else {
-    mul_fac <- 1
-  }
 
-  #standard IRT 2-PL model
+  #standard IRT 2-PL model (the latent-space models use the same probabilities,
+  #computed from the distance between persons and items)
   if(type=='simulate') {
-    votes <- as.numeric((mul_fac*pr_vote)>runif(N))
+    votes <- as.numeric(pr_vote>runif(N))
   } else if(type=='predict') {
-    votes <- t(apply(pr_vote,1,function(c) as.numeric((c*mul_fac)>runif(N))))
+    # 0/1, as the outcome is coded in the data
+    votes <- runif(length(pr_vote)) < pr_vote
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
   } else if(type=="epred") {
-    
+
     votes <- pr_vote
-    
+
   } else if(type=='log_lik') {
-    if(inflate) {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcome), 
-                          dbinom(1,size = 1,prob=pr_absence[,c]*mul_fac,log=TRUE),
-                          dbinom(outcome-1,size=1,prob=pr_vote[,c]*mul_fac,log=TRUE))
-      })
-      
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- dbinom(outcome-1,size=1,prob=pr_vote[,c]*mul_fac,log=TRUE)})
-    }
-    return(t(over_iters))
+    # outcome is 0/1
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 0, outcome), nrow(pr_vote))
+    obs_ll <- dbinom(y, size=1, prob=pr_vote, log=TRUE)
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
   
   
@@ -65,7 +124,7 @@
   }
   
   if(type=='simulate') {
-    combined <- ifelse((pr_absence*mul_fac)<(runif(N)+pr_boost),votes,NA)
+    combined <- ifelse(pr_absence<(runif(N)+pr_boost),votes,NA)
     
     combined <- combined - min(combined,na.rm=TRUE)
     
@@ -111,15 +170,7 @@
                         person_cov = person_cov_formula,
                         item_cov = item_cov_formula)
 
-    return(out_data) 
-  } else if(type=='predict') {
-    combined <- sapply(1:nrow(pr_absence), function(c) ifelse(pr_absence[c,]<(runif(N)+pr_boost),votes[c,],2))
-    # add one to have minimum = 1
-    combined <- combined + 1
-    attr(combined,'output') <- 'all'
-    # transpose to make S x N matrix
-    return(t(combined))
-    
+    return(out_data)
   } else if(type=="epred") {
     
     # need to calculate pr(Yes)pr(Present) + Pr(Yes)pr(Absent)
@@ -176,38 +227,20 @@
   }
   
   if(type=='simulate') {
-    
+
     cutpoints <- quantile(pr_vote,probs=seq(0,1,length.out = 3))
     cutpoints <- cutpoints[c(1,3)]
-    
-  } else if(type=='predict') {
-    # over posterior draws
-    
-    cutpoints <- filter(cutpoints, item_id==item_points[1]) %>% 
-      ungroup %>% 
-      spread(key="cut",value=".value") %>% 
-      select(`1`,`2`) %>% 
-      as.matrix
-    # 
-    # cuts_iters <- sapply(1:nrow(cutpoints), function(i) {
-    #   cuts <- sapply(1:ncol(cutpoints),function(y) {
-    #     qlogis(pr_vote[i,]) - cutpoints[i,y]
-    #   })
-    # },simplify='array')
-    
-  } else if(type=='log_lik') {
-    if(inflate) {
-      n_outcomes <- length(unique(outcome)) - 1
-    } else {
-      n_outcomes <- length(unique(outcome))
-    }
-    # over posterior draws
-    cuts_iters <- sapply(1:nrow(cutpoints), function(i) {
-      cuts <- sapply(1:ncol(cutpoints),function(y) {
-        qlogis(pr_vote[i,]) - c(cutpoints[i,y])
-      })
-    },simplify='array')
-    
+
+  } else {
+
+    # posterior: cutpoints is a draws x 2 matrix of this item's cutpoints
+    # (logit scale) and phi a vector of draws of this item's phi
+
+    n_draws <- nrow(pr_vote)
+    eta <- qlogis(pr_vote)
+    pr_above_low <- plogis(eta - matrix(cutpoints[,1], nrow=n_draws, ncol=ncol(pr_vote)))
+    pr_one <- plogis(eta - matrix(cutpoints[,2], nrow=n_draws, ncol=ncol(pr_vote)))
+
   }
   
   # Now we pick votes as a function of the number of categories
@@ -265,61 +298,37 @@
     return(out_data)
 
   } else if(type=='predict') {
-    
-    if(output=='observed') {
-      
-      combined <- sapply(1:nrow(pr_vote), function(i) {
-        
-        rordbeta(n=ncol(pr_vote),mu=pr_vote[i,],phi=phi[i],
-                 cutpoints=cutpoints[i,])
-        
-              })
-      
-      combined <- t(combined)
-      
-      attr(combined,'output') <- 'observed'
-      attr(combined,'output_type') <- 'continuous'
-    } else if(output=='missing') {
-      
-      combined <- apply(pr_absence, 2,function(c) as.numeric(c>runif(N)))
-      
-      attr(combined,'output') <- 'missing'
-      attr(combined,'output_type') <- 'discrete'
-    }
-    
-    return(combined)
-    
-  } else if(type=='log_lik') {
-    
-    out_num <- as.numeric(outcome)
-    
-    over_iters <- sapply(1:ncol(pr_vote), function(d) {
-        
-        dordbeta(x=out_num,
-                 mu=pr_vote[,d],
-                 phi=phi[d],
-                 cutpoints=cuts_iters[,d])
 
-    },simplify='array')
-    
-    if(inflate) {
-      # remove top category for vote prediction
-      out_num[out_num==max(out_num)] <- max(out_num) - 1
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcome), 
-                          dbinom(1,size = 1,prob=pr_absence[,c],log=TRUE),
-                          log(over_iters[out_num,,c]))
-      })
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- log(over_iters[out_num,,c])
-      })
-    }
-    
-    attr(outdens,'output') <- 'all'
-    return(t(outdens))
+    votes <- t(sapply(1:nrow(pr_vote), function(i) {
+      rordbeta(n=ncol(pr_vote),mu=pr_vote[i,],phi=phi[i],
+               cutpoints=cutpoints[i,])
+    }))
+
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+
+  } else if(type=='epred') {
+
+    # E[y] = Pr(y = 1) + Pr(0 < y < 1) * mean of the beta part
+    return(.inflate_epred(pr_one + (pr_above_low - pr_one) * pr_vote,
+                          pr_absence, inflate))
+
+  } else if(type=='log_lik') {
+
+    # same density as ordbeta_lpdf in the Stan model. Stan gets the data
+    # rounded to 15 significant digits (cmdstanr's JSON), which turns
+    # continuous values within about 1e-15 of 1 into exactly 1, so do the same
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 0.5, signif(outcome, 15)), n_draws)
+    phi_mat <- matrix(phi, nrow=n_draws, ncol=ncol(pr_vote))
+
+    obs_ll <- ifelse(y==0, log1p(-pr_above_low),
+                     ifelse(y==1, log(pr_one),
+                            log(pr_above_low - pr_one) +
+                              stats::dbeta(y, pr_vote*phi_mat, (1-pr_vote)*phi_mat, log=TRUE)))
+
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
-  
+
 }
 
 .ordinal_ratingscale <- function(pr_absence=NULL,
@@ -342,9 +351,10 @@
                     item_miss_x=NULL,
                     item_miss_discrim_cov_effect=NULL,
                     miss_val=NULL,
+                    output=NULL,
                     ...)
 {
-  
+
   # if(inflate && type!='simulate') {
   #   ordinal_outcomes <- ordinal_outcomes -1
   # }
@@ -364,27 +374,18 @@
     cuts <- sapply(cutpoints,function(y) {
       qlogis(pr_vote) - qlogis(y)
     },simplify='array')
-  } else if(type=='predict') {
-    # over posterior draws
-    cuts_iters <- sapply(1:nrow(cutpoints), function(i) {
-      cuts <- sapply(1:ncol(cutpoints),function(y) {
-        qlogis(pr_vote[i,]) - c(cutpoints[i,y])
-      })
-    },simplify='array')
+  } else if(type %in% c('predict','log_lik','epred')) {
 
-  } else if(type=='log_lik') {
-    if(inflate) {
-      n_outcomes <- length(unique(outcome)) - 1
-    } else {
-      n_outcomes <- length(unique(outcome))
-    }
-    # over posterior draws
-    cuts_iters <- sapply(1:nrow(cutpoints), function(i) {
-      cuts <- sapply(1:ncol(cutpoints),function(y) {
-        qlogis(pr_vote[i,]) - c(cutpoints[i,y])
-      })
-    },simplify='array')
-    
+    # Pr(y > k) for each cutpoint k: a draws x observations x cutpoints array,
+    # using the same parameterization as ordered_logistic() in Stan
+    n_draws <- nrow(pr_vote)
+    n_cuts <- ncol(cutpoints)
+    cut_mat <- matrix(as.numeric(cutpoints), nrow=n_draws)
+    eta <- qlogis(pr_vote)
+    pr_above <- vapply(1:n_cuts, function(k) plogis(eta - cut_mat[,k]),
+                       matrix(0, n_draws, ncol(pr_vote)))
+    dim(pr_above) <- c(n_draws, ncol(pr_vote), n_cuts)
+
   }
   
   # Now we pick votes as a function of the number of categories
@@ -451,63 +452,33 @@
     return(out_data)
   } else if(type=='predict') {
 
-    over_iters <- sapply(1:nrow(pr_vote), function(d) {
-      votes <- sapply(1:dim(cuts_iters)[1], function(i) {
-        
-        this_cut <- cuts_iters[i,,d]
-        
-        pr_bottom <- 1 - plogis(this_cut[1])
-        
-        mid_prs <- sapply(1:(length(this_cut)-1), function(c) {
-          plogis(this_cut[c]) - plogis(this_cut[c+1])
-        })
-        
-        pr_top <- plogis(this_cut[length(this_cut)])
-        
-        return(sample(as.integer(ordinal_outcomes),
-                      size=1,prob=c(pr_bottom,mid_prs,pr_top)))
-      })
-    })
+    # the category (1 = lowest) is 1 + the number of cutpoints the outcome is
+    # above: y > k when u < Pr(y > k), for one uniform draw u per draw and
+    # observation, as Pr(y > k) falls with k
+    u <- array(runif(n_draws * ncol(pr_vote)), dim=dim(pr_above))
+    votes <- 1 + rowSums(u < pr_above, dims=2)
 
-    combined <- sapply(1:ncol(pr_absence), function(c) ifelse(pr_absence[,c]<(runif(N)+pr_boost),over_iters[c,],miss_val))
-    
-    attr(combined,'output') <- 'all'
-    return(combined)
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+
+  } else if(type=='epred') {
+
+    # expected category (1 = lowest): 1 + sum over k of Pr(y > k)
+    return(.inflate_epred(1 + apply(pr_above, c(1,2), sum), pr_absence, inflate))
+
   } else if(type=='log_lik') {
-    over_iters <- sapply(1:ncol(pr_vote), function(d) {
-      votes <- sapply(1:dim(cuts_iters)[1], function(i) {
-        
-        this_cut <- cuts_iters[i,,d]
-        
-        pr_bottom <- 1 - plogis(this_cut[1])
-        
-        mid_prs <- sapply(1:(length(this_cut)-1), function(c) {
-          plogis(this_cut[c]) - plogis(this_cut[c+1])
-        })
-        
-        pr_top <- plogis(this_cut[length(this_cut)])
-        
-        return(c(pr_bottom,mid_prs,pr_top))
-      })
-    },simplify='array')
-    out_num <- as.numeric(outcome)
 
-    if(inflate) {
-      # remove top category for vote prediction
-      out_num[out_num==max(out_num)] <- max(out_num) - 1
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcome), 
-                          dbinom(1,size = 1,prob=pr_absence[,c],log=TRUE),
-                          log(over_iters[out_num,,c]))
-      })
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- log(over_iters[out_num,,c])
-      })
-    }
-    
-    attr(outdens,'output') <- 'all'
-    return(t(outdens))
+    # outcome is the category, 1 to number of cutpoints + 1
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- ifelse(is_miss, 1, outcome)
+
+    obs_ll <- sapply(seq_along(y), function(j) {
+      upper <- if(y[j] > 1) pr_above[,j,y[j]-1] else rep(1, n_draws)
+      lower <- if(y[j] <= n_cuts) pr_above[,j,y[j]] else rep(0, n_draws)
+      log(upper - lower)
+    })
+    obs_ll <- matrix(obs_ll, nrow=n_draws)
+
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
                    
 }
@@ -710,6 +681,7 @@
                     type='simulate',
                     output=NULL,
                     outcome=NULL,
+                    miss_val=NULL,
                     cov_effect=NULL,
                     person_x=NULL,
                     person_cov_effect=NULL,
@@ -724,20 +696,16 @@
   if(type=='simulate') {
     votes <- rpois(n = length(pr_vote),lambda = exp(qlogis(pr_vote)))
   } else if(type=='predict') {
-    votes <- apply(pr_vote,2,function(c) rpois(n=length(c),lambda = exp(qlogis(c))))
+    votes <- rpois(n=length(pr_vote), lambda=exp(qlogis(pr_vote)))
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+  } else if(type=='epred') {
+    # expected count
+    return(.inflate_epred(exp(qlogis(pr_vote)), pr_absence, inflate))
   } else if(type=='log_lik') {
-    if(inflate) {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcome), 
-                          dbinom(1,size = 1,prob=pr_absence[,c],log=TRUE),
-                          dpois(outcome,lambda=exp(qlogis(pr_vote[,c])),log=TRUE))
-      })
-      
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- dpois(outcome,lambda=exp(qlogis(pr_vote[,c])),log=TRUE)})
-    }
-    return(t(over_iters))
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 0, outcome), nrow(pr_vote))
+    obs_ll <- dpois(y, lambda=exp(qlogis(pr_vote)), log=TRUE)
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
   
   
@@ -795,20 +763,114 @@
                         unbounded = TRUE)
 
     return(out_data)
-  } else if(type=='predict') {
-    if(output=='observed') {
-      combined <- votes
-      attr(combined,'output') <- 'observed'
-      attr(combined,'output_type') <- 'discrete'
-    } else if(output=='missing') {
-      combined <- apply(pr_absence, 2,function(c) as.numeric(c>runif(N)))
-      attr(combined,'output') <- 'missing'
-      attr(combined,'output_type') <- 'discrete'
+  }
+
+}
+
+#' Binomial outcomes (model types 17 and 18): successes out of `trials`
+#'
+#' `pr_vote` is the probability of success. For `type='simulate'` it is a
+#' vector with one value per observation; otherwise it is a draws x
+#' observations matrix, and `trials` has one value per observation.
+#' @noRd
+.binomial <- function(pr_absence=NULL,
+                      pr_vote=NULL,
+                      N=NULL,
+                      inflate=NULL,
+                      trials=NULL,
+                      person_points=NULL,
+                      item_points=NULL,
+                      time_points=NULL,
+                      type='simulate',
+                      output=NULL,
+                      outcome=NULL,
+                      miss_val=NULL,
+                      person_x=NULL,
+                      person_cov_effect=NULL,
+                      item_x=NULL,
+                      item_discrim_cov_effect=NULL,
+                      ...)
+{
+
+  if(type=='simulate') {
+
+    trials <- rep_len(trials, length(pr_vote))
+
+    votes <- rbinom(n=length(pr_vote), size=trials, prob=pr_vote)
+
+    # remove pr of inflate if model is not inflated
+    pr_boost <- if(inflate) 0 else 1
+
+    combined <- ifelse(pr_absence<(runif(N)+pr_boost),votes,NA)
+
+    # Create a score dataset
+
+    out_data <- tibble(outcome_disc=combined,
+                       outcome_trials=trials,
+                       person_id=person_points,
+                       time_id=time_points,
+                       item_id=item_points,
+                       group_id='G')
+
+    # Handle person covariates (matrix multiplication for covariate contribution)
+    has_person_cov <- !is.null(person_x) && is.matrix(person_x) && ncol(person_x) >= 1 &&
+                      !is.null(person_cov_effect) && any(person_cov_effect != 0)
+
+    # Handle item covariates
+    has_item_cov <- !is.null(item_x) && is.matrix(item_x) && ncol(item_x) >= 1 &&
+                    !is.null(item_discrim_cov_effect) && any(item_discrim_cov_effect != 0)
+
+    person_cov_formula <- NULL
+    item_cov_formula <- NULL
+
+    if (has_person_cov) {
+      person_cov_value <- as.vector(person_x %*% person_cov_effect)
+      cov_data <- distinct(out_data, person_id, time_id) %>%
+        arrange(person_id, time_id) %>%
+        mutate(person_cov = person_cov_value[person_id])
+      out_data <- left_join(out_data, cov_data, by = c("person_id", "time_id"))
+      person_cov_formula <- ~ person_cov
     }
-    # transpose to make S x N matrix
-    return(combined)
-  } 
-  
+
+    if (has_item_cov) {
+      item_cov_value <- as.vector(item_x %*% item_discrim_cov_effect)
+      item_cov_data <- tibble(item_id = 1:nrow(item_x), item_cov = item_cov_value)
+      out_data <- left_join(out_data, item_cov_data, by = "item_id")
+      item_cov_formula <- ~ item_cov
+    }
+
+    out_data <- id_make(score_data = out_data,
+                        person_cov = person_cov_formula,
+                        item_cov = item_cov_formula)
+
+    return(out_data)
+
+  }
+
+  # posterior quantities: draws x observations matrices
+
+  n_draws <- nrow(pr_vote)
+  trials_mat <- matrix(trials, nrow=n_draws, ncol=ncol(pr_vote), byrow=TRUE)
+
+  if(type=='predict') {
+
+    votes <- rbinom(n=length(pr_vote), size=trials_mat, prob=pr_vote)
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+
+  } else if(type=='epred') {
+
+    # expected number of successes
+    return(.inflate_epred(trials_mat * pr_vote, pr_absence, inflate))
+
+  } else if(type=='log_lik') {
+
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 0, outcome), n_draws)
+    obs_ll <- dbinom(y, size=trials_mat, prob=pr_vote, log=TRUE)
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
+
+  }
+
 }
 
 .normal <- function(pr_absence=NULL,
@@ -824,6 +886,7 @@
                     type='simulate',
                     output='observed',
                     outcome=NULL,
+                    miss_val=NULL,
                     cov_effect=NULL,
                     person_x=NULL,
                     person_cov_effect=NULL,
@@ -838,22 +901,16 @@
   if(type=='simulate') {
     votes <- rnorm(n = length(pr_vote),mean = qlogis(pr_vote),sd = sigma_sd)
   } else if(type=='predict') {
-
-    votes <- sapply(1:ncol(pr_vote),function(c) rnorm(n=nrow(pr_vote),mean=qlogis(pr_vote[,c]),sd=sigma_sd[c]))
-    
+    # sigma_sd: draws of this item's residual SD
+    votes <- sapply(1:ncol(pr_vote),function(c) rnorm(n=nrow(pr_vote),mean=qlogis(pr_vote[,c]),sd=sigma_sd))
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+  } else if(type=='epred') {
+    return(.inflate_epred(qlogis(pr_vote), pr_absence, inflate))
   } else if(type=='log_lik') {
-    if(inflate) {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcome), 
-                          dbinom(1,size = 1,prob=pr_absence[,c],log=TRUE),
-                          dnorm(outcome,mean=qlogis(pr_vote[,c]),sd=sigma_sd[c],log=TRUE))
-      })
-      
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- dnorm(outcome,mean=qlogis(pr_vote[,c]),sd=sigma_sd[c],log=TRUE)})
-    }
-    return(t(over_iters))
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 0, outcome), nrow(pr_vote))
+    obs_ll <- dnorm(y, mean=qlogis(pr_vote), sd=sigma_sd, log=TRUE)
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
   
   
@@ -910,18 +967,6 @@
                         item_cov = item_cov_formula)
 
     return(out_data)
-  } else if(type=='predict') {
-    if(output=='observed') {
-      combined <- votes
-      attr(combined,'output') <- 'observed'
-      attr(combined,'output_type') <- 'continuous'
-    } else if(output=='missing') {
-      combined <- apply(pr_absence, 2,function(c) as.numeric(c>runif(N)))
-      attr(combined,'output') <- 'missing'
-      attr(combined,'output_type') <- 'discrete'
-    }
-    # transpose to make S x N matrix
-    return(combined)
   } 
   
 }
@@ -939,6 +984,7 @@
                     type='simulate',
                     output='observed',
                     outcome=NULL,
+                    miss_val=NULL,
                     cov_effect=NULL,
                     person_x=NULL,
                     person_cov_effect=NULL,
@@ -953,20 +999,17 @@
   if(type=='simulate') {
     votes <- rlnorm(n = length(pr_vote),meanlog = qlogis(pr_vote),sdlog = sigma_sd)
   } else if(type=='predict') {
-    votes <- sapply(1:ncol(pr_vote),function(c) rlnorm(n=nrow(pr_vote),meanlog=qlogis(pr_vote[,c]),sdlog=sigma_sd[c]))
+    # sigma_sd: draws of this item's residual SD
+    votes <- sapply(1:ncol(pr_vote),function(c) rlnorm(n=nrow(pr_vote),meanlog=qlogis(pr_vote[,c]),sdlog=sigma_sd))
+    return(.predict_output(votes, pr_absence, inflate, miss_val, output))
+  } else if(type=='epred') {
+    # mean of the log-normal distribution
+    return(.inflate_epred(exp(qlogis(pr_vote) + sigma_sd^2/2), pr_absence, inflate))
   } else if(type=='log_lik') {
-    if(inflate) {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- ifelse(is.na(outcomel), 
-                          dbinom(1,size = 1,prob=pr_absence[,c],log=TRUE),
-                          dlnorm(outcome,meanlog=qlogis(pr_vote[,c]),sdlog=sigma_sd[c],log=TRUE))
-      })
-
-    } else {
-      over_iters <- sapply(1:ncol(pr_vote), function(c) {
-        outdens <- dlnorm(outcome,meanlog=qlogis(pr_vote[,c]),sdlog=sigma_sd[c],log=TRUE)})
-    }
-    return(t(over_iters))
+    is_miss <- .miss_rows(outcome, miss_val, inflate)
+    y <- .by_obs(ifelse(is_miss, 1, outcome), nrow(pr_vote))
+    obs_ll <- dlnorm(y, meanlog=qlogis(pr_vote), sdlog=sigma_sd, log=TRUE)
+    return(.inflate_log_lik(obs_ll, pr_absence, is_miss, inflate))
   }
   
   
@@ -1024,18 +1067,6 @@
                         unbounded = TRUE)
 
     return(out_data)
-  } else if(type=='predict') {
-    if(output=='observed') {
-      combined <- votes
-      attr(combined,'output') <- 'observed'
-      attr(combined,'output_type') <- 'continuous'
-    } else if(output=='missing') {
-      combined <- apply(pr_absence, 2,function(c) as.numeric(c>runif(N)))
-      attr(combined,'output') <- 'missing'
-      attr(combined,'output_type') <- 'discrete'
-    }
-    # transpose to make S x N matrix
-    return(combined)
   }
 }
 

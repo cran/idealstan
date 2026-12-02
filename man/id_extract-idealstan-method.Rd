@@ -13,7 +13,10 @@
 \code{'obs_discrim'} for non-inflated item (bill) discrimination scores,
 \code{'obs_diff'} for non-inflated item (bill) difficulty scores,
 \code{'miss_discrim'} for inflated item (bill) discrimination scores,
-and \code{'miss_diff'} for inflated item (bill) difficulty scores.}
+and \code{'miss_diff'} for inflated item (bill) difficulty scores.
+With more than one dimension, \code{'persons'}, \code{'obs_discrim'} and
+\code{'miss_discrim'} also return the parameters of dimensions 2 to D
+(\code{L_full_d}, \code{sigma_reg_d} and \code{sigma_abs_d}).}
 
 \item{...}{Any additional arguments passed on to the \code{\link[rstan]{extract}} function.}
 }
@@ -33,6 +36,7 @@ informative names.
 All parameters are returned in the order in which they were input into the \code{\link{id_make}} function.
 }
 \examples{
+\dontshow{if (id_backend_available()) withAutoprint(\{ # examplesIf}
 \donttest{
 data('senate114')
 senate114$cast_code <- ifelse(senate114$cast_code=="Absent", NA,
@@ -48,4 +52,5 @@ if(interactive()) {
 }
 
 }
+\dontshow{\}) # examplesIf}
 }

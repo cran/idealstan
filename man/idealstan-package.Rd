@@ -10,7 +10,7 @@ R Interface to Stan for Item-Response Theory Ideal Point Models
 }
 \details{
 See the README on
-\href{https://github.com/saudiwin/idealstan/blob/master/README.md}{GitHub}
+\href{https://github.com/saudiwin/idealstan}{GitHub}
 }
 \references{
 \enumerate{
@@ -28,6 +28,11 @@ Useful links:
 }
 \author{
 \strong{Maintainer}: Robert Kubinec \email{bobkubinec@gmail.com}
+
+Authors:
+\itemize{
+  \item Robert Kubinec \email{bobkubinec@gmail.com}
+}
 
 }
 \keyword{internal}

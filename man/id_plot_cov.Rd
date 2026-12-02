@@ -16,6 +16,7 @@ id_plot_cov(
   upb = 0.95,
   facet_ncol = 2,
   cov_type = "person_cov",
+  dim = 1,
   ...
 )
 }
@@ -60,6 +61,9 @@ number of columns in the multiple plots}
 \code{'discrim_reg_cov'} for bill/item discrimination parameters from regular (non-inflated) model, and
 \code{'discrim_infl_cov'} for bill/item discrimination parameters from inflated model.}
 
+\item{dim}{For models with more than one dimension, the dimension whose covariate
+effects to plot. Default is 1.}
+
 \item{...}{Additional argument passed on to \code{id_me}}
 }
 \value{
@@ -80,6 +84,7 @@ Note that the function produces a \code{ggplot2} object, which can
 be further modified with \code{ggplot2} functions.
 }
 \examples{
+\dontshow{if (id_backend_available()) withAutoprint(\{ # examplesIf}
 \donttest{
 # Fit a model with a person-level covariate
 data('senate114')
@@ -98,4 +103,5 @@ id_plot_cov(sen_cov_est, calc_param='age')
 # Plot the raw person-level covariate coefficients
 id_plot_cov(sen_cov_est)
 }
+\dontshow{\}) # examplesIf}
 }

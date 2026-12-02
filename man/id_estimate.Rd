@@ -28,6 +28,8 @@ id_estimate(
   restrict_ind_low = NULL,
   num_restrict_high = 1,
   num_restrict_low = 1,
+  num_dim = 1,
+  restrict_ind_dim = NULL,
   fixtype = "prefix",
   const_type = "persons",
   id_refresh = 0,
@@ -43,8 +45,9 @@ id_estimate(
   discrim_reg_shape = 2,
   discrim_miss_scale = 2,
   discrim_miss_shape = 2,
+  discrim_corr = FALSE,
+  discrim_corr_eta = 2,
   person_sd = 3,
-  time_fix_sd = 0.1,
   time_var = 10,
   spline_knots = NULL,
   spline_degree = 2,
@@ -52,7 +55,6 @@ id_estimate(
   ar1_down = -1,
   boundary_prior = NULL,
   time_center_cutoff = 50,
-  restrict_var = FALSE,
   ar_prior = c(2, 2),
   diff_reg_sd = 3,
   diff_miss_sd = 3,
@@ -66,6 +68,7 @@ id_estimate(
   gp_nugget = 0.1,
   gp_rho = 0.5,
   gp_alpha = 0.5,
+  backend = NULL,
   cmdstan_path_user = NULL,
   map_over_id = "persons",
   save_files = NULL,
@@ -180,6 +183,18 @@ how many parameters to constraint to positive values? Default is 1.}
 \item{num_restrict_low}{If using variational inference for identification (\code{ixtype="vb_full"}),
 how many parameters to constraint to positive negative values? Default is 1.}
 
+\item{num_dim}{The number of dimensions of the ideal points. Default is 1. With more
+than one dimension, every person has an ideal point on each dimension, and every item
+has an observed and a missingness discrimination on each dimension (or, for
+latent-space models, a position on each dimension). See the section on
+multidimensional models below for how these models are identified.}
+
+\item{restrict_ind_dim}{If \code{num_dim} is more than 1 and \code{fixtype="prefix"}, a vector of
+\code{num_dim - 1} character values or integer indices: the persons (\code{const_type="persons"})
+or items (\code{const_type="items"}) that identify dimensions 2 to \code{num_dim}, in order. They
+must differ from \code{restrict_ind_high}, \code{restrict_ind_low} and each other. With
+\code{fixtype="vb_full"} they are chosen automatically.}
+
 \item{fixtype}{Sets the particular kind of identification used on the model, could be either 'vb_full'
 (identification provided exclusively by running a variational identification model with no prior info), or
 'prefix' (two indices of ideal points or items to fix are provided to
@@ -214,7 +229,10 @@ observed discrimination parameters (default is +1)}
 
 \item{discrim_reg_lb}{Lower bound of the rescaled Beta distribution for
 observed discrimination parameters (default is -1). Set to 0 for
-conventional IRT.}
+conventional IRT. If \code{discrim_reg_lb} and \code{discrim_reg_upb} are both positive,
+the observed discriminations instead get an exponential prior with mean
+\code{discrim_reg_scale} and no upper bound, and the identification constraints are
+not used (the sign of the scale is fixed by the positive discriminations).}
 
 \item{discrim_miss_upb}{Upper bound of the rescaled Beta distribution for
 missing discrimination parameters (default is +1)}
@@ -235,13 +253,25 @@ of the missingness discrimination parameters.}
 \item{discrim_miss_shape}{Set the shape parameter for the rescaled Beta distribution
 of the missingness discrimination parameters.}
 
+\item{discrim_corr}{Whether to let each item's observed discrimination and
+missingness discrimination be correlated. If \code{TRUE}, the priors of the two
+discriminations are joined with a Gaussian copula that has a single correlation
+parameter (\code{discrim_rho}) shared by all items. Each discrimination keeps its usual
+prior as its marginal distribution, so only their dependence is added. This applies
+to items with a missing-data inflated model (model types 2, 4, 6, 8, 10, 12, 16
+and 18), except latent-space models and, when \code{const_type="items"}, the items
+pinned for identification. The correlation is only informed by inflated items
+with missing data, so with few such items its posterior will mostly reflect its
+prior. See \code{summary(fit, pars='discrim_corr')}. Default is \code{FALSE}.}
+
+\item{discrim_corr_eta}{Prior for the correlation when \code{discrim_corr=TRUE}:
+\code{(discrim_rho + 1)/2} has a Beta(\code{discrim_corr_eta}, \code{discrim_corr_eta}) prior,
+which is the LKJ prior for a 2 x 2 correlation matrix. A value of 1 is uniform
+on (-1, 1); larger values favour correlations closer to 0. Default is 2.}
+
 \item{person_sd}{The standard deviation of the Normal distribution prior for
 persons (all non-constrained person ideal point parameters). Default is weakly informative (3)
 on the logit scale.}
-
-\item{time_fix_sd}{The variance of the over-time component of the first person/legislator
-is fixed to this value as a reference.
-Default is 0.1.}
 
 \item{time_var}{The mean of the exponential distribution for over-time variances for
 ideal point parameters. Default (10) is weakly informative on the logit scale.}
@@ -281,9 +311,6 @@ and random walk models. Below this number the model will employ a
 non-centered approach. The default is 50 time points, which is
 relatively arbitrary and higher values may be better if sampling
 quality is poor above the threshold.}
-
-\item{restrict_var}{Whether to fix the variance parameter for the first person trajectory. Default
-is FALSE (usually not necessary).}
 
 \item{ar_prior}{If an AR(1) model is used, this 2-length vector sets the
 shape (alpha) and scale (beta) of the Beta prior on the AR-1 adjustment
@@ -338,6 +365,14 @@ squared-exponential kernel}
 \item{gp_alpha}{The mean of the exponential prior of the alpha parameters of the
 GP squared-exponential kernel}
 
+\item{backend}{The R package used to run Stan: \code{"cmdstanr"}, which runs a
+CmdStan installation, or \code{"stanr"}, which runs Stan inside R and doesn't need
+CmdStan. The default (\code{NULL}) uses the option \code{idealstan.backend} if it is set
+(for example with \code{options(idealstan.backend = "stanr")}), and otherwise
+cmdstanr if it and CmdStan are installed and stanr if not. With stanr, all MCMC
+chains start from the same initial values, and \code{save_files}, \code{compile_optim}
+and \code{cmdstan_path_user} don't apply.}
+
 \item{cmdstan_path_user}{Default is NULL, and so will default to whatever is set in
 \code{cmdstanr} package. Specify a file path  here to use a different \code{cmdtstan}
 installation.}
@@ -350,7 +385,8 @@ distinct values to improve parallelization.}
 \item{save_files}{The location to save CSV files with MCMC draws from \code{cmdstanr}.
 The default is \code{NULL}, which will use a folder in the package directory.}
 
-\item{compile_optim}{Whether to use Stan compile optimization flags (off by default)}
+\item{compile_optim}{Whether to use Stan compile optimization flags (off by default).
+Only applies to \code{backend = "cmdstanr"}.}
 
 \item{debug}{For debugging purposes, turns off threading to enable more informative
 error messages from Stan. Also recompiles model objects.}
@@ -363,7 +399,9 @@ statements to the console. A level of 1 will print log-probability before
 and after likelihood functions are calculated. A level of 2 will also
 print out the log probability contributions of priors. Default is 0.}
 
-\item{...}{Additional parameters passed on to Stan's sampling engine. See \link[cmdstanr:model-method-sample]{cmdstanr::sample} for more information.}
+\item{...}{Additional parameters passed on to Stan's sampling engine. See \link[cmdstanr:sample]{cmdstanr::sample} for more information
+(stanr's \verb{$sample()}, \verb{$pathfinder()} and \verb{$laplace()} methods take the same arguments,
+other than those for CmdStan's output files).}
 }
 \value{
 A fitted \code{\link[=idealstan]{idealstan()}} object that contains posterior samples of all parameters either via full Bayesian inference
@@ -404,7 +442,12 @@ the number of the model in the list to the \code{model_type} option to fit the m
 \item Latent Space (binary response) ideal point model with missing-data inflation
 \item Ordered Beta (proportion/percentage) with no missing data
 \item Ordered Beta (proportion/percentage) with missing-data inflation
+\item Binomial (successes out of a number of trials) with no missing-data inflation
+\item Binomial (successes out of a number of trials) with missing-data inflation
 }
+
+Binomial models need the number of trials for each outcome, passed to the
+\code{outcome_trials} argument of \code{\link[=id_make]{id_make()}}.
 }
 \section{Time-Varying Inference}{
 
@@ -460,7 +503,7 @@ The parameter \code{fixtype} enables you to change the type of identification us
 does not require any further
 information from you in order for the model to be fit. In this version of identification,
 an unidentified model is run using
-variational Bayesian inference (see \code{\link[rstan:stanmodel-method-vb]{rstan::vb()}}). The function will then select two
+variational Bayesian inference (see \code{\link[rstan:vb]{rstan::vb()}}). The function will then select two
 persons/legislators or items/bills that end up on either end of the ideal point spectrum,
 and pin their ideal points
 to those specific values.
@@ -483,12 +526,49 @@ this can be changed using the \code{fix_high} and
 \code{fix_low} options. This pinned range is sufficient to identify
 all of the models
 implemented in idealstan, though fiddling with some parameters may be
-necessary in difficult cases. For time-series models, one of the
-person ideal point over-time variances is also fixed to .1, a value that
-can be changed using the option \code{time_fix_sd}.
+necessary in difficult cases.
+}
+
+\section{Multidimensional Models}{
+
+\code{idealstan} can also fit models with more than one dimension.
+These are compensatory dimensions, meaning they are linear and additive. That is,
+we can think of the decision-making of actors as taking into account each dimension as a separate component
+where the different components (dimensions) do not interact. This feature of multidimensional models makes identification more challenging, especially for
+time-varying models, and consequently will require significantly more persons or items to pin. Generally speaking,
+the number of persons or items will be equal to the total dimensions plus 1, and any pinned person or item
+will have a discrimination of 0 on other dimensions as they become reference persons/items (in a similar manner
+to how dummy variables are coded). More details are available in the package vignette at
+\url{https://saudiwin.github.io/idealstan/vignettes/Multidimensional.html}.
+The  \code{num_dim} parameter sets the number of dimensions (default is 1).
+Generally speaking, at least one person per dimension is needed for
+identification as identification becomes increasingly more challenging with
+extra dimensions. To specify the number use the argument \code{restrict_ind_dim}.
+
+With \code{const_type="persons"}, \code{num_dim + 1} persons should be pinned. The person
+to pin can be specified with
+\code{restrict_ind_high} and \code{restrict_ind_low}, and they are pinned to \code{fix_high} and \code{fix_low}
+on dimension 1 and to 0 on the other dimensions (important point: they must have
+no relationship to other dimensions).
+
+With \code{const_type="items"}, the discriminations work similarly--the items specified in \code{restrict_ind_high} have
+a discrimination of 0 on
+dimensions 2 to \code{num_dim}. With positive
+discriminations (i.e., the traditional IRT model, when both \code{discrim_reg_lb} and \code{discrim_reg_upb} are positive), you
+can still specify persons/items to pin because the positivity constraint
+alone won't identify multiple dimensions.
+
+It's important to note that person-level hierarchical covariates have a separate effect on each dimension,
+and relatedly for item covariates on each dimension's discriminations. Correlation of
+observed and missingness discrimination (\code{discrim_corr=TRUE}) works as
+expected across dimensions.
+
+If a multi-dimensional model is fitted, the user can specify the \code{dim} argument in plotting and summary
+functions where applicable to access the estimates for that specific dimension.
 }
 
 \examples{
+\dontshow{if (id_backend_available()) withAutoprint(\{ # examplesIf}
 
 # First we can simulate data for an IRT 2-PL model that is inflated for missing data
 library(ggplot2)
@@ -567,7 +647,7 @@ restrict_ind_low = "WARREN, Elizabeth")
 
 id_plot_persons(sen_est)
 }
-
+\dontshow{\}) # examplesIf}
 }
 \references{
 \enumerate{
@@ -580,6 +660,6 @@ id_plot_persons(sen_est)
 \seealso{
 \code{\link[=id_make]{id_make()}} for pre-processing data,
 \code{\link[=id_plot_persons]{id_plot_persons()}} for plotting results,
-\code{\link[=summary]{summary()}} for obtaining posterior quantiles,
+\link[=summary,idealstan-method]{summary()} for obtaining posterior quantiles,
 \code{\link[=id_post_pred]{id_post_pred()}} for producing predictive replications.
 }

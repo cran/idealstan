@@ -9,7 +9,7 @@ id_plot_ppc(object, ...)
 \arguments{
 \item{object}{A fitted \code{idealstan} object}
 
-\item{...}{Other arguments passed on to \code{\link[bayesplot:PPC-discrete]{bayesplot::ppc_bars()}}}
+\item{...}{Other arguments passed on to \code{\link[bayesplot:ppc_bars]{bayesplot::ppc_bars()}}}
 }
 \value{
 A \code{ggplot2} object (from the \code{bayesplot} package) comparing observed and
@@ -21,15 +21,13 @@ from a fitted \code{idealstan} model. Functions are documented in the
 actual method.
 }
 \details{
-This function is a wrapper around \code{\link[bayesplot:PPC-discrete]{bayesplot::ppc_bars()}},
-\code{\link[bayesplot:PPC-distributions]{bayesplot::ppc_dens_overlay()}} and
-\code{\link[bayesplot:PPC-distributions]{bayesplot::ppc_violin_grouped()}} that plots the posterior predictive distribution
+This function is a wrapper around \code{\link[bayesplot:ppc_bars]{bayesplot::ppc_bars()}},
+\code{\link[bayesplot:ppc_dens_overlay]{bayesplot::ppc_dens_overlay()}} and
+\code{\link[bayesplot:ppc_violin_grouped]{bayesplot::ppc_violin_grouped()}} that plots the posterior predictive distribution
 derived from \code{\link[=id_post_pred]{id_post_pred()}} against the original data. You can also subset the
 posterior predictions over
-legislators/persons or
-bills/item sby specifying the ID of each in the original data as a character vector.
-Only persons or items can be specified,
-not both.
+legislators/persons and
+bills/items by specifying the ID of each in the original data as a character vector.
 
 If you specify a value for \code{group} that is either a person ID or a group ID
 (depending on whether a person or group-level model was fit), then you can see the
@@ -38,6 +36,7 @@ to \code{item}, you can see how well the model predictions compare to the true v
 for that specific item.
 }
 \examples{
+\dontshow{if (id_backend_available()) withAutoprint(\{ # examplesIf}
 \donttest{
 sim <- id_sim_gen()
 est <- id_estimate(sim, model_type=1, fixtype='vb_full',
@@ -46,4 +45,5 @@ ppc <- id_post_pred(est, draws=50)
 id_plot_ppc(est, ppc_pred=ppc)
 id_plot_ppc(est, ppc_pred=ppc, combine_item=FALSE, prompt_plot=FALSE)
 }
+\dontshow{\}) # examplesIf}
 }

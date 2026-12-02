@@ -17,12 +17,21 @@
 #' If items of multiple types are included, a column `model_id` must be included with
 #' the model type (see `id_estimate` function documentation for list of model IDs)
 #' for the response distribution, such as 
-#' 1 for binary non-inflated, etc. If an ordinal outcome is included, an additional column
-#' `ordered_id` must be included that has the total count of categories for that 
-#' ordinal variable (i.e., 3 for 3 categories). 
+#' 1 for binary non-inflated, etc. If an ordinal outcome is included with items of
+#' other types, an additional column `ordered_id` must be included that has the total
+#' count of categories for that ordinal variable (i.e., 3 for 3 categories). If every
+#' item is ordinal, `ordered_id` can be left out, and the number of categories is the
+#' number of distinct values of the outcome (other than missing values).
 #' 
 #' For discrete data, it is recommended to include a numeric variable that starts at 0, such 
 #' as values of 0 and 1 for binary data and 0,1,2 for ordinal/categorical data.
+#' For count data (Poisson and binomial models), `outcome_disc` must be the count itself.
+#' 
+#' For binomial outcomes (model types 17 and 18 in [id_estimate()]), `outcome_disc` is the 
+#' number of successes and a second column, passed to `outcome_trials`, gives the number 
+#' of trials for each outcome (i.e., 3 successes out of 10 trials). The number of trials 
+#' can differ across rows but cannot be smaller than the number of successes. It is not 
+#' needed for rows with a missing outcome.
 #' For continuous (unbounded) data, it is recommended to standardize the outcome to improve
 #' model convergence and fit. 
 #' 
@@ -61,8 +70,12 @@
 #' measured score or vote in the data or a `rollcall` data object from package `pscl`.
 #' @param outcome_disc Column name of the outcome with discrete values in `score_data`, default is `"outcome_disc"`
 #' @param outcome_cont Column name of the outcome with discrete values in `score_data`, default is `"outcome_disc"`
+#' @param outcome_trials Column name of the number of trials for binomial outcomes 
+#' (model types 17 and 18) in `score_data`, default is `"outcome_trials"`. Only needed
+#' for binomial models, where `outcome_disc` is the number of successes.
 #' @param ordered_id Column name of the variable showing the count of categories for 
-#' ordinal/categorical items (must be at least 3 categories)
+#' ordinal/categorical items (must be at least 3 categories). Only needed when ordinal
+#' items are combined with other types of items.
 #' @param ignore_id Optional column for identifying observations that should not be 
 #' modeled (i.e., not just treated as missing, rather removed during estimation). Should 
 #' be a binary vector (0 for remove and 1 for include). Useful for time-varying models where
@@ -184,6 +197,7 @@
 id_make <- function(score_data=NULL,
                     outcome_disc='outcome_disc',
                     outcome_cont='outcome_cont',
+                    outcome_trials='outcome_trials',
                     person_id='person_id',
                     item_id='item_id',
                     time_id='time_id',
@@ -239,6 +253,7 @@ id_make <- function(score_data=NULL,
   # test for input and quote
   outcome_disc <- .check_quoted(outcome_disc,quo(outcome_disc))
   outcome_cont <- .check_quoted(outcome_cont,quo(outcome_cont))
+  outcome_trials <- .check_quoted(outcome_trials,quo(outcome_trials))
   ordered_id <- .check_quoted(ordered_id,quo(ordered_id))
   item_id <- .check_quoted(item_id,quo(item_id))
   time_id <- .check_quoted(time_id,quo(time_id))
@@ -271,12 +286,15 @@ id_make <- function(score_data=NULL,
   test_time <- try(pull(score_data,!!time_id),silent=TRUE)
   test_out_disc <- try(factor(pull(score_data,!!outcome_disc)),silent=TRUE)
   test_out_cont <- try(pull(score_data,!!outcome_cont),silent=TRUE)
+  test_out_trials <- try(pull(score_data,!!outcome_trials),silent=TRUE)
   test_ordered <- try(pull(score_data,!!ordered_id),silent=TRUE)
   
+  # group IDs are kept as a factor so the labels can be used to pin groups and
+  # label the results (integer codes alone lose them)
   if(any('try-error' %in% class(test_group))) {
-    score_rename$group_id <- 1L
+    score_rename$group_id <- factor(1L)
   } else {
-    score_rename$group_id <- as.integer(test_group)
+    score_rename$group_id <- test_group
   }
   if(any('try-error' %in% class(test_time))) {
     score_rename$time_id <- 1L
@@ -288,6 +306,14 @@ id_make <- function(score_data=NULL,
     
   } else {
     score_rename$outcome_disc <- as.integer(test_out_disc)
+    # outcome_disc only keeps the order of the values, so also keep the
+    # numeric values, which count models (Poisson and binomial) need
+    score_rename$outcome_disc_raw <- suppressWarnings(as.numeric(as.character(pull(score_data,!!outcome_disc))))
+  }
+
+  if(!any('try-error' %in% class(test_out_trials))) {
+    # number of trials for binomial outcomes (model types 17 and 18)
+    score_rename$outcome_trials <- suppressWarnings(as.numeric(as.character(test_out_trials)))
   }
   
   if(any('try-error' %in% class(test_out_cont))) {
@@ -296,8 +322,10 @@ id_make <- function(score_data=NULL,
     score_rename$outcome_cont <- test_out_cont
   }
   
-  if(any("try_error" %in% class(test_ordered))) {
-    
+  if(any("try-error" %in% class(test_ordered))) {
+    # no column with the number of ordinal categories: id_estimate counts them
+    # from the data if every item is ordinal
+    score_rename$ordered_id <- NA_real_
   } else {
     score_rename$ordered_id <- test_ordered
   }
@@ -485,7 +513,8 @@ id_make <- function(score_data=NULL,
       levels(score_rename$outcome_disc) <- c(levels(score_rename$outcome_disc),
                                              "Joint Posterior")
       
-      score_rename$outcome_disc[score_rename$model_id>8 & score_rename$model_id<13] <- "Joint Posterior"
+      # continuous models (normal, lognormal and ordered beta) use outcome_cont
+      score_rename$outcome_disc[score_rename$model_id %in% c(9,10,11,12,15,16)] <- "Joint Posterior"
       
     }
     
@@ -501,39 +530,44 @@ id_make <- function(score_data=NULL,
     } else {
       max_val <- max(pull(score_rename,!!outcome_cont),na.rm=TRUE)
     }
-    
-    # make missing data the highest observed value
+
+    # code missing data above the highest observed value. The code is a
+    # whole number because miss_val is a character vector when a discrete
+    # outcome is present, and a fractional code does not always convert back
+    # to the same double, so missing values would go undetected
+    miss_code <- ceiling(max_val) + 1
+
     if(is.na(miss_val[2])) {
-      
+
       if("outcome_disc" %in% names(score_rename)) {
         # only truly missing if discrete outcome also missing
-        score_rename$outcome_cont[score_rename$outcome_disc=="Joint Posterior" & !is.na(score_rename$outcome_disc)] <- coalesce(score_rename$outcome_cont[score_rename$outcome_disc=="Joint Posterior" & !is.na(score_rename$outcome_disc)],max_val+1L)
-        
+        score_rename$outcome_cont[score_rename$outcome_disc=="Joint Posterior" & !is.na(score_rename$outcome_disc)] <- coalesce(score_rename$outcome_cont[score_rename$outcome_disc=="Joint Posterior" & !is.na(score_rename$outcome_disc)],miss_code)
+
         # need to set another value for not truly missing values for appended datasets
-        score_rename$outcome_cont[score_rename$outcome_disc!="Joint Posterior"] <- max_val + 2L
+        score_rename$outcome_cont[score_rename$outcome_disc!="Joint Posterior"] <- miss_code + 1
       } else {
-        
-        score_rename <- mutate(score_rename,!! quo_name(outcome_cont) := coalesce(!!outcome_cont,max_val+1L))
+
+        score_rename <- mutate(score_rename,!! quo_name(outcome_cont) := coalesce(!!outcome_cont,miss_code))
       }
     } else {
       if("outcome_disc" %in% names(score_rename)) {
         score_rename <- mutate(score_rename,!! quo_name(outcome_cont) := ifelse(!!outcome_cont==miss_val[2] & outcome_disc=="Joint Posterior" &
-                                                                                  !is.na(outcome_disc),max_val+1L,!!outcome_cont))
+                                                                                  !is.na(outcome_disc),miss_code,!!outcome_cont))
         # need to set another value for not truly missing values for appended datasets
-        score_rename$outcome_cont[score_rename$outcome_disc!="Joint Posterior"] <- max_val + 2L
+        score_rename$outcome_cont[score_rename$outcome_disc!="Joint Posterior"] <- miss_code + 1
       } else {
-        score_rename <- mutate(score_rename,!! quo_name(outcome_cont) := ifelse(!!outcome_cont==miss_val[2],max_val+1L,!!outcome_cont))
+        score_rename <- mutate(score_rename,!! quo_name(outcome_cont) := ifelse(!!outcome_cont==miss_val[2],miss_code,!!outcome_cont))
       }
-      
+
     }
-    
-    miss_val[2] <- max_val + 1L
-  } 
+
+    miss_val[2] <- miss_code
+  }
   
   
   
   # need to sort by integer vs. continuous
-  score_rename$discrete <- as.numeric(score_rename$model_id %in% c(1,2,3,4,5,6,7,8,13,14))
+  score_rename$discrete <- as.numeric(score_rename$model_id %in% c(1,2,3,4,5,6,7,8,13,14,17,18))
   score_rename <- arrange(score_rename,desc(discrete),person_id,item_id)
   
   outobj <- new('idealdata',
@@ -589,7 +623,12 @@ id_make <- function(score_data=NULL,
 #'   \item Latent Space (binary response) ideal point model with missing-data inflation
 #'   \item Ordered Beta (proportion/percentage) with no missing data
 #'   \item Ordered Beta (proportion/percentage) with missing-data inflation
+#'   \item Binomial (successes out of a number of trials) with no missing-data inflation
+#'   \item Binomial (successes out of a number of trials) with missing-data inflation
 #' }
+#' 
+#' Binomial models need the number of trials for each outcome, passed to the 
+#' `outcome_trials` argument of [id_make()].
 #' 
 #' @section Time-Varying Inference:
 #' 
@@ -661,10 +700,43 @@ id_make <- function(score_data=NULL,
 #' `fix_low` options. This pinned range is sufficient to identify 
 #' all of the models
 #' implemented in idealstan, though fiddling with some parameters may be 
-#' necessary in difficult cases. For time-series models, one of the 
-#' person ideal point over-time variances is also fixed to .1, a value that
-#' can be changed using the option `time_fix_sd`.
-#' @param idealdata An object produced by the [id_make()] 
+#' necessary in difficult cases.
+#' @section Multidimensional Models:
+#' \code{idealstan} can also fit models with more than one dimension.
+#' These are compensatory dimensions, meaning they are linear and additive. That is, 
+#' we can think of the decision-making of actors as taking into account each dimension as a separate component
+#' where the different components (dimensions) do not interact. This feature of multidimensional models makes identification more challenging, especially for
+#' time-varying models, and consequently will require significantly more persons or items to pin. Generally speaking,
+#' the number of persons or items will be equal to the total dimensions plus 1, and any pinned person or item
+#' will have a discrimination of 0 on other dimensions as they become reference persons/items (in a similar manner
+#' to how dummy variables are coded). More details are available in the package vignette at
+#' <https://saudiwin.github.io/idealstan/vignettes/Multidimensional.html>.
+#' The  `num_dim` parameter sets the number of dimensions (default is 1). 
+#' Generally speaking, at least one person per dimension is needed for 
+#' identification as identification becomes increasingly more challenging with
+#' extra dimensions. To specify the number use the argument `restrict_ind_dim`.
+#'
+#' With `const_type="persons"`, `num_dim + 1` persons should be pinned. The person
+#' to pin can be specified with
+#' `restrict_ind_high` and `restrict_ind_low`, and they are pinned to `fix_high` and `fix_low`
+#' on dimension 1 and to 0 on the other dimensions (important point: they must have
+#' no relationship to other dimensions).
+#'
+#' With `const_type="items"`, the discriminations work similarly--the items specified in `restrict_ind_high` have 
+#' a discrimination of 0 on
+#' dimensions 2 to `num_dim`. With positive
+#' discriminations (i.e., the traditional IRT model, when both `discrim_reg_lb` and `discrim_reg_upb` are positive), you
+#' can still specify persons/items to pin because the positivity constraint
+#' alone won't identify multiple dimensions.
+#'
+#' It's important to note that person-level hierarchical covariates have a separate effect on each dimension,
+#' and relatedly for item covariates on each dimension's discriminations. Correlation of 
+#' observed and missingness discrimination (`discrim_corr=TRUE`) works as 
+#' expected across dimensions.
+#'
+#' If a multi-dimensional model is fitted, the user can specify the `dim` argument in plotting and summary 
+#' functions where applicable to access the estimates for that specific dimension.
+#' @param idealdata An object produced by the [id_make()]
 #' containing a score/vote matrix for use for estimation & plotting
 #' @param model_type An integer reflecting the kind of model to be estimated. 
 #' See below.
@@ -768,6 +840,16 @@ id_make <- function(score_data=NULL,
 #' how many parameters to constraint to positive values? Default is 1.
 #' @param num_restrict_low If using variational inference for identification (`ixtype="vb_full"`),
 #' how many parameters to constraint to positive negative values? Default is 1.
+#' @param num_dim The number of dimensions of the ideal points. Default is 1. With more
+#' than one dimension, every person has an ideal point on each dimension, and every item
+#' has an observed and a missingness discrimination on each dimension (or, for
+#' latent-space models, a position on each dimension). See the section on
+#' multidimensional models below for how these models are identified.
+#' @param restrict_ind_dim If `num_dim` is more than 1 and `fixtype="prefix"`, a vector of
+#' `num_dim - 1` character values or integer indices: the persons (`const_type="persons"`)
+#' or items (`const_type="items"`) that identify dimensions 2 to `num_dim`, in order. They
+#' must differ from `restrict_ind_high`, `restrict_ind_low` and each other. With
+#' `fixtype="vb_full"` they are chosen automatically.
 #' @param fix_high A vector of length `restrict_ind_high` with values 
 #' that the high fixed person ideal point(s) should be
 #' fixed to. Default is +2. Does not apply when `const_type="items"`; in that case,
@@ -782,8 +864,11 @@ id_make <- function(score_data=NULL,
 #' @param discrim_reg_upb Upper bound of the rescaled Beta distribution for 
 #' observed discrimination parameters (default is +1)
 #' @param discrim_reg_lb Lower bound of the rescaled Beta distribution for 
-#' observed discrimination parameters (default is -1). Set to 0 for 
-#' conventional IRT.
+#' observed discrimination parameters (default is -1). Set to 0 for
+#' conventional IRT. If `discrim_reg_lb` and `discrim_reg_upb` are both positive,
+#' the observed discriminations instead get an exponential prior with mean
+#' `discrim_reg_scale` and no upper bound, and the identification constraints are
+#' not used (the sign of the scale is fixed by the positive discriminations).
 #' @param discrim_miss_upb Upper bound of the rescaled Beta distribution for 
 #' missing discrimination parameters (default is +1)
 #' @param discrim_miss_lb Lower bound of the rescaled Beta distribution for 
@@ -797,11 +882,20 @@ id_make <- function(score_data=NULL,
 #' of the missingness discrimination parameters.
 #' @param discrim_miss_shape Set the shape parameter for the rescaled Beta distribution
 #' of the missingness discrimination parameters.
-#' @param restrict_var Whether to fix the variance parameter for the first person trajectory. Default
-#' is FALSE (usually not necessary).
-#' @param time_fix_sd The variance of the over-time component of the first person/legislator
-#' is fixed to this value as a reference. 
-#' Default is 0.1.
+#' @param discrim_corr Whether to let each item's observed discrimination and
+#' missingness discrimination be correlated. If `TRUE`, the priors of the two
+#' discriminations are joined with a Gaussian copula that has a single correlation
+#' parameter (`discrim_rho`) shared by all items. Each discrimination keeps its usual
+#' prior as its marginal distribution, so only their dependence is added. This applies
+#' to items with a missing-data inflated model (model types 2, 4, 6, 8, 10, 12, 16
+#' and 18), except latent-space models and, when `const_type="items"`, the items
+#' pinned for identification. The correlation is only informed by inflated items
+#' with missing data, so with few such items its posterior will mostly reflect its
+#' prior. See `summary(fit, pars='discrim_corr')`. Default is `FALSE`.
+#' @param discrim_corr_eta Prior for the correlation when `discrim_corr=TRUE`:
+#' `(discrim_rho + 1)/2` has a Beta(`discrim_corr_eta`, `discrim_corr_eta`) prior,
+#' which is the LKJ prior for a 2 x 2 correlation matrix. A value of 1 is uniform
+#' on (-1, 1); larger values favour correlations closer to 0. Default is 2.
 #' @param time_var The mean of the exponential distribution for over-time variances for
 #' ideal point parameters. Default (10) is weakly informative on the logit scale.
 #' @param ar1_up The upper bound of the AR(1) parameter, default is +1.
@@ -869,12 +963,20 @@ id_make <- function(score_data=NULL,
 #' GP squared-exponential kernel
 #' @param gp_rho The mean of the exponential prior of the rho parameters of the GP
 #' squared-exponential kernel
+#' @param backend The R package used to run Stan: `"cmdstanr"`, which runs a
+#' CmdStan installation, or `"stanr"`, which runs Stan inside R and doesn't need
+#' CmdStan. The default (`NULL`) uses the option `idealstan.backend` if it is set
+#' (for example with `options(idealstan.backend = "stanr")`), and otherwise
+#' cmdstanr if it and CmdStan are installed and stanr if not. With stanr, all MCMC
+#' chains start from the same initial values, and `save_files`, `compile_optim`
+#' and `cmdstan_path_user` don't apply.
 #' @param cmdstan_path_user Default is NULL, and so will default to whatever is set in
 #' `cmdstanr` package. Specify a file path  here to use a different `cmdtstan`
 #' installation.
 #' @param save_files The location to save CSV files with MCMC draws from `cmdstanr`. 
 #' The default is `NULL`, which will use a folder in the package directory.
-#' @param compile_optim Whether to use Stan compile optimization flags (off by default)
+#' @param compile_optim Whether to use Stan compile optimization flags (off by default).
+#' Only applies to `backend = "cmdstanr"`.
 #' @param debug For debugging purposes, turns off threading to enable more informative
 #'   error messages from Stan. Also recompiles model objects.
 #' @param init_pathfinder Whether to generate initial values from the Pathfinder 
@@ -883,14 +985,16 @@ id_make <- function(score_data=NULL,
 #' statements to the console. A level of 1 will print log-probability before
 #' and after likelihood functions are calculated. A level of 2 will also 
 #' print out the log probability contributions of priors. Default is 0.
-#' @param ... Additional parameters passed on to Stan's sampling engine. See [cmdstanr::sample] for more information.
+#' @param ... Additional parameters passed on to Stan's sampling engine. See [cmdstanr::sample] for more information
+#' (stanr's `$sample()`, `$pathfinder()` and `$laplace()` methods take the same arguments,
+#' other than those for CmdStan's output files).
 #' @return A fitted [idealstan()] object that contains posterior samples of all parameters either via full Bayesian inference
 #' or a variational approximation if `use_method` is set to `"pathfinder"` or `"laplace"`. This object can then be passed to the plotting functions for further analysis.
 #' @seealso [id_make()] for pre-processing data,
 #' [id_plot_persons()] for plotting results,
-#' [summary()] for obtaining posterior quantiles,
+#' [summary()][summary,idealstan-method] for obtaining posterior quantiles,
 #' [id_post_pred()] for producing predictive replications.
-#' @examples
+#' @examplesIf id_backend_available()
 #' 
 #' # First we can simulate data for an IRT 2-PL model that is inflated for missing data
 #' library(ggplot2)
@@ -999,6 +1103,8 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                         restrict_ind_low=NULL,
                         num_restrict_high=1,
                         num_restrict_low=1,
+                        num_dim=1,
+                        restrict_ind_dim=NULL,
                         fixtype='prefix',
                         const_type="persons",
                         id_refresh=0,
@@ -1013,8 +1119,9 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                         discrim_reg_shape=2,
                         discrim_miss_scale=2,
                         discrim_miss_shape=2,
+                        discrim_corr=FALSE,
+                        discrim_corr_eta=2,
                         person_sd=3,
-                        time_fix_sd=.1,
                         time_var=10,
                         spline_knots=NULL,
                         spline_degree=2,
@@ -1022,7 +1129,6 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                         ar1_down=-1,
                         boundary_prior=NULL,
                         time_center_cutoff=50,
-                        restrict_var=FALSE,
                         ar_prior=c(2,2),
                         diff_reg_sd=3,
                         diff_miss_sd=3,
@@ -1036,6 +1142,7 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                         gp_nugget=.1,
                         gp_rho=.5,
                         gp_alpha=.5,
+                        backend=NULL,
                         cmdstan_path_user=NULL,
                         map_over_id="persons",
                         save_files=NULL,
@@ -1047,65 +1154,39 @@ id_estimate <- function(idealdata=NULL,model_type=2,
   
   # check for correct use_method option
 
+  # options that have been removed: fixing the over-time variance of the first person
+  dots <- list(...)
+  removed <- intersect(names(dots), c("restrict_var", "time_fix_sd"))
+  if(length(removed) > 0) {
+    warning("The option(s) ", paste(removed, collapse=" and "), " are no longer available ",
+            "and are ignored.", call.=FALSE)
+    dots <- dots[setdiff(names(dots), removed)]
+  }
+
+  if(!is.numeric(num_dim) || length(num_dim) != 1 || num_dim < 1 || num_dim %% 1 != 0) {
+    stop("num_dim should be a whole number of 1 or more.")
+  }
+
   if(!(use_method) %in% c("mcmc","pathfinder","laplace")) stop("You have entered a value for use_method that is not supported. At present the estimation routines are 'mcmc', 'pathfinder', or 'laplace'. Please see the associated working paper for more details at https://osf.io/preprints/osf/8j2bt_v3")
 
-  # Check if cmdstanr is installed first (before attempting check_installed)
-  # This prevents errors in non-interactive sessions
+  # check that the backend (cmdstanr or stanr) can run models
 
-  if(!is_installed("cmdstanr")) {
+  backend <- .pick_backend(backend)
 
-    # In interactive sessions, offer to install
-    if(interactive()) {
-
-      install_cmdstanr <- function(pkg, ...) {
-        install.packages(pkg, repos = c('https://stan-dev.r-universe.dev'))
-      }
-
-      check_installed("cmdstanr",
-                      version="0.8.1",
-                      reason="idealstan requires the package cmdstanr to run. This package is available from an external repository, https://stan-dev.r-universe.dev.",
-                      action=install_cmdstanr)
-
-      # Check again after potential installation
-      if(!is_installed("cmdstanr")) {
-        message("The R package cmdstanr is not installed so idealstan cannot estimate models. Please go to https://mc-stan.org/cmdstanr/ for installation instructions for the package cmdstanr.")
-        return(NULL)
-      }
-
-    } else {
-      # Non-interactive: just return NULL with message
-      message("The R package cmdstanr is not installed so idealstan cannot estimate models. Please go to https://mc-stan.org/cmdstanr/ for installation instructions for the package cmdstanr.")
-      return(NULL)
-    }
-  }
-  
-  # only allow estimation to proceed if cmdstan is also installed
-  
-  if(is.null(
-    cmdstanr::cmdstan_version(error_on_NA = FALSE))) {
-    
-    message("R package cmdstanr is installed but cmdstan is not yet installed & set up. Please load the R package cmdstanr and use function install_cmdstan() to install cmdstan on your local machine. For more information, see https://mc-stan.org/cmdstanr/.")
-    
-    return(NULL)
-    
-  }
-  
-  # don't allow user to change this
-  
-  het_var <- TRUE
-  
-  
-  # check to make sure cmdstanr is working
-  
-  if(is.null(cmdstanr::cmdstan_version())) {
-    message("You need to install cmdstan with cmdstanr to compile models. Use the function install_cmdstan() in the cmdstanr package.")
-  }
-  
   # set path if user specifies
-  if(!is.null(cmdstan_path_user))
+  if(!is.null(cmdstan_path_user) && backend == "cmdstanr" && is_installed("cmdstanr"))
     cmdstanr::set_cmdstan_path(cmdstan_path_user)
-  
-  if(!file.exists(system.file("stan_files","irt_standard_map",
+
+  if(!.check_backend(backend)) return(NULL)
+
+  # don't allow user to change this
+
+  het_var <- TRUE
+
+  # the compiled model: an executable for cmdstanr, a shared library for stanr
+  compiled_model <- if(backend == "stanr") ".irt_standard_map.so" else "irt_standard_map"
+
+  if(!file.exists(system.file("stan_files",compiled_model,
                               package="idealstan"))) {
     message("Compiling model. Will take some time as this is the first time the package has been used.")
     message("Have you thought about donating to relief for victims of Yemen's famine?")
@@ -1118,43 +1199,10 @@ id_estimate <- function(idealdata=NULL,model_type=2,
   # stan_code_gpu <- system.file("stan_files","irt_standard_gpu.stan",
   #                              package="idealstan")
   # 
-  if(compile_optim) {
+  idealdata@stanmodel_map <- .compile_stan(stan_code_map, backend=backend,
+                                           threads=!debug, optim=compile_optim,
+                                           force=debug)
 
-    idealdata@stanmodel_map <- stan_code_map %>%
-      cmdstanr::cmdstan_model(include_paths=dirname(stan_code_map),
-                    cpp_options = list(stan_threads = !debug,
-                                       STAN_CPP_OPTIMS=TRUE),
-                    force_recompile=debug)
-    
-    # idealdata@stanmodel_gpu <- stan_code_gpu %>%
-    #   cmdstan_model(include_paths=dirname(stan_code_map),
-    #                 cpp_options = list(stan_threads = !debug,
-    #                                    STAN_CPP_OPTIMS=TRUE,
-    #                                    STAN_OPENCL=TRUE,
-    #                                    opencl_platform_id = 0,
-    #                                    opencl_device_id = 0),
-    #                 force_recompile=debug)
-    
-  } else {
-
-    idealdata@stanmodel_map <- stan_code_map %>%
-      cmdstanr::cmdstan_model(include_paths=dirname(stan_code_map),
-                    cpp_options = list(stan_threads = !debug),
-                    force_recompile=debug)
-    
-    # for pathfinder
-    
-    # idealdata@stanmodel_gpu <- stan_code_gpu %>%
-    #   cmdstan_model(include_paths=dirname(stan_code_map),
-    #                 cpp_options = list(stan_threads = !debug,
-    #                                    STAN_OPENCL=TRUE,
-    #                                    opencl_platform_id = 0,
-    #                                    opencl_device_id = 0),
-    #                 force_recompile=debug)
-    
-    
-  }
-  
   # add in default arguments if missing
   
   if(is.null(restrict_sd_high)) {
@@ -1218,8 +1266,9 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                          discrim_reg_shape=discrim_reg_shape,
                          discrim_miss_scale=discrim_miss_scale,
                          discrim_miss_shape=discrim_miss_shape,
+                         discrim_corr=discrim_corr,
+                         discrim_corr_eta=discrim_corr_eta,
                          person_sd=person_sd,
-                         time_fix_sd=time_fix_sd,
                          time_var=time_var,
                          spline_knots=spline_knots,
                          spline_degree=spline_degree,
@@ -1228,7 +1277,6 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                          ar1_down=ar1_down,
                          boundary_prior=boundary_prior,
                          time_center_cutoff=time_center_cutoff,
-                         restrict_var=restrict_var,
                          ar_prior=ar_prior,
                          diff_reg_sd=diff_reg_sd,
                          diff_miss_sd=diff_miss_sd,
@@ -1244,6 +1292,8 @@ id_estimate <- function(idealdata=NULL,model_type=2,
                          debug_mode=debug_mode,
                          num_restrict_high=num_restrict_high,
                          num_restrict_low=num_restrict_low,
+                         num_dim=num_dim,
+                         restrict_ind_dim=restrict_ind_dim,
                          ordbeta_phi_mean=ordbeta_phi_mean,
                          ordbeta_cut_alpha=ordbeta_cut_alpha,
                          ordbeta_cut_phi=ordbeta_cut_phi)
@@ -1254,7 +1304,15 @@ id_estimate <- function(idealdata=NULL,model_type=2,
   remove_list <- all_data$remove_list
   idealdata <- all_data$idealdata
   out_list <- all_data$out_list
-  
+
+  .warn_inflated_no_missing(remove_list)
+
+  if(isTRUE(discrim_corr) && this_data$num_corr == 0) {
+    warning("discrim_corr=TRUE has no effect because no items use a missing-data ",
+            "inflated model (model types 2, 4, 6, 8, 10, 12, 16 or 18) with an ",
+            "unpinned discrimination.", call.=FALSE)
+  }
+
   # need to save n_cats
   
   idealdata@n_cats_rat <- remove_list$n_cats_rat
@@ -1262,21 +1320,19 @@ id_estimate <- function(idealdata=NULL,model_type=2,
   idealdata@order_cats_rat <- remove_list$order_cats_rat
   idealdata@order_cats_grm <- remove_list$order_cats_grm
   
-  outobj <- sample_model(object=idealdata,nchains=nchains,niters=niters,warmup=warmup,ncores=ncores,
-                         this_data=this_data,use_method=use_method,
-                         save_files=save_files,
-                         keep_param=keep_param,
-                         within_chain=within_chain,
-                         init_pathfinder=init_pathfinder,
-                         seed=seed,
-                         ...)
+  outobj <- do.call(sample_model, c(list(object=idealdata,nchains=nchains,niters=niters,warmup=warmup,ncores=ncores,
+                                         this_data=this_data,use_method=use_method,
+                                         save_files=save_files,
+                                         keep_param=keep_param,
+                                         init_pathfinder=init_pathfinder,
+                                         seed=seed),
+                                    dots))
   
   outobj@model_type <- model_type
   outobj@time_proc <- this_data$time_proc
   outobj@use_groups <- use_groups
   outobj@map_over_id <- map_over_id
-  outobj@time_fix_sd <- time_fix_sd
-  outobj@restrict_var <- restrict_var
+  outobj@restrict_var <- FALSE
   outobj@time_center_cutoff <- time_center_cutoff
   outobj@orig_order <- out_list$this_data$orig_order
   outobj@this_data <- this_data

@@ -1,4 +1,4 @@
-## ----setup, include=FALSE, cache=FALSE----------------------------------------
+## ----setup, echo=TRUE, cache=FALSE--------------------------------------------
 knitr::opts_chunk$set(echo = TRUE,warning=FALSE,fig.align = 'center',fig.width=6, fig.height=5)
 
 library(idealstan)

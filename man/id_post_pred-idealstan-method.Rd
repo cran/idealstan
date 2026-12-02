@@ -8,7 +8,7 @@
   object,
   newdata = NULL,
   draws = 100,
-  output = "observed",
+  output = NULL,
   type = "predict",
   covar = "person",
   sample_scores = NULL,
@@ -30,13 +30,22 @@ covariates on to items.}
 \item{draws}{The number of draws to use from the total number of posterior draws (default is 100). Set to "all" to use all draws in the chains.
 For reproducibility, you can also pass a vector of specific draws to use.}
 
-\item{output}{If the model has an unbounded outcome (Poisson, continuous, etc.), then
-specify whether to show the \code{'observed'} data (the default) or the binary
-output \code{'missing'} showing whether an observation was predicted as missing or not}
+\item{output}{Which outcomes to predict: \code{'observed'} (the outcome, predicted for
+every observation as if it were observed), \code{'missing'} (1 if an observation is
+predicted to be missing and 0 if not, for models with missing-data inflation) or
+\code{'all'} (the outcome, with the predicted missing values of models with missing-data
+inflation coded as in the data, as an extra category; discrete outcomes only).
+The default (\code{NULL}) is \code{'all'} for binary and ordinal outcomes and \code{'observed'}
+for the other outcomes.}
 
 \item{type}{Whether to produce posterior predictive values (\code{'predict'}, the default),
 the posterior expected (average) values (\code{'epred'}),
-or log-likelihood values (\code{'log_lik'}). See the How to Evaluate Models vignette for more info.}
+or log-likelihood values (\code{'log_lik'}). See the How to Evaluate Models vignette for more info.
+The expected value is the mean of the outcome: the probability of a 1 for binary
+models, the expected category (1 = lowest) for ordinal models, and the mean count,
+number of successes or value for the other models. For models with missing-data
+inflation it is multiplied by the probability that the outcome is observed, and the
+log-likelihood includes the probability of the outcome being observed or missing.}
 
 \item{covar}{What kind of covariates to include as part of the prediction -- either
 "person" (the default) or "items" if you included predictors for item discriminations.}
@@ -52,8 +61,15 @@ function.}
 \item{pred_outcome}{In the case of ordinal responses, the number of the category to
 predict. Defaults to top category.}
 
-\item{use_cores}{Number of cores to use for multicore parallel processing with
-the base R \code{parallel} package}
+\item{use_cores}{Number of cores to use for computing the predictions of the
+items in parallel. Defaults to 1 (no parallelization).
+The work runs in parallel through the \pkg{future} package: with more than one
+core and no plan set, a \code{future::multisession} plan with that many
+workers (separate R sessions, which work everywhere, including Windows,
+RStudio and Positron). To use another backend, set it with
+\code{future::plan()} before calling, for example
+\code{future::plan(future::multicore, workers = 4)}; that plan is then used
+whatever the number of cores.}
 
 \item{use_chain}{ID of MCMC chain to use rather than all chains (the default).}
 
@@ -81,6 +97,7 @@ in the score/vote matrix.
 Also see \code{help("posterior_predict", package = "rstanarm")}
 }
 \examples{
+\dontshow{if (id_backend_available()) withAutoprint(\{ # examplesIf}
 \donttest{
 sim <- id_sim_gen()
 est <- id_estimate(sim, model_type=1, fixtype='vb_full',
@@ -90,4 +107,5 @@ ppc <- id_post_pred(est, draws=50)
 # log-likelihood matrix (for loo)
 ll <- id_post_pred(est, type='log_lik')
 }
+\dontshow{\}) # examplesIf}
 }
